@@ -1,123 +1,179 @@
-// Code for Attiny85
-// Switchless mod for Megadrive
+// Switchless MOD clàssic per a Mega Drive (ATtiny25 / ATtiny45 / ATtiny85)
 //
-// Code by: Kamencesc
-// Board by: Kamencesc
-//
-// Site: http://www.kamencesc.com/
-// Git-hub: https://github.com/kamencesc/MD-Switchless-MOD-ATtiny
-// 19-02-2021
-//--------------------------------------------------------------------
-//    * ATtiny25/45/85 pinout
 //                 __  __
-// RST      5/A0 -| 1`´8 |- VCC
-// BTN      3/A3 -| 2  7 |- 2/A1    LENGUAGE
+// RST      5/A0 -| 1  8 |- VCC
+// BTN      3/A3 -| 2  7 |- 2/A1    LANGUAGE (country)
 // HERZ     4/A2 -| 3  6 |- 1       LED1
 //           GND -|_4__5_|- 0       LED2
 //
-//--------------------------------------------------------------------
+// Taula de regions (connexió directa a JP1-JP4 sense inversors):
+//   1 = EU    : Language HIGH (ENG), Herz LOW  (50Hz) -> LED1
+//   2 = USA   : Language HIGH (ENG), Herz HIGH (60Hz) -> LED1 + LED2
+//   3 = JAPAN : Language LOW  (JAP), Herz HIGH (60Hz) -> LED2
 
 #include <EEPROM.h>
 
-//config reset pins
-const int btn = 3;
-const int rst = 5 ;
-//config dual led pins
-const int led1 = 1;
-const int led2 = 0;
-//config mode pins
-const int country = 2;
-const int herz = 4;
+// ====================================================================
+// CONFIGURACIÓ D'USUARI
+// ====================================================================
+// Tipus de LED bicolor de 3 potes:
+//   0 = Càtode comú (pota comuna a GND; el LED s'encén amb HIGH)
+//   1 = Ànode comú  (pota comuna a VCC; el LED s'encén amb LOW)
+#define LED_COMMON_ANODE 0
 
-//Bicolor LED config
-//1 = Common Anode
-//0 = Common Catode
-const int LEDs=0; 
+// ====================================================================
+// PINS I CONSTANTS
+// ====================================================================
+const uint8_t PIN_BTN     = 3; // Polsador de reset a GND (usa INPUT_PULLUP)
+const uint8_t PIN_RST     = 5; // Sortida open-drain a la consola (requereix RSTDISBL)
+const uint8_t PIN_LED1    = 1;
+const uint8_t PIN_LED2    = 0;
+const uint8_t PIN_COUNTRY = 2; // JP1/JP2 (HIGH = Anglès, LOW = Japonès)
+const uint8_t PIN_HERZ    = 4; // JP3/JP4 (HIGH = 60Hz, LOW = 50Hz)
 
-int btnState = 0;
-int btnPress = 0;
+const uint8_t LED_ON  = LED_COMMON_ANODE ? LOW  : HIGH;
+const uint8_t LED_OFF = LED_COMMON_ANODE ? HIGH : LOW;
 
-//config first region region: 1 for EU, 2 for USA, 3 for JAPAN
-int region = 1;
+// Temps en mil·lisegons
+const uint16_t HOLD_THRESHOLD_MS = 600;  // Temps per entrar en selecció de regió
+const uint16_t CYCLE_INTERVAL_MS = 1000; // Temps entre cada color en mantenir premut
+const uint16_t RESET_PULSE_MS    = 200;  // Durada del pols de reset a GND
+const uint8_t  DEBOUNCE_MS       = 30;
 
-int timepress = 0;
+const uint8_t EEPROM_ADDR = 0;
 
-//eeprom
-int address = 0;
-int value;
+// Regió activa (1 = EU, 2 = USA, 3 = JAPAN)
+uint8_t region = 1;
 
-void setup() {
-  //config pinmodes
-
-  //reset button
-  pinMode(rst, OUTPUT);
-  pinMode(btn, INPUT);
-  //dual led
-  pinMode(led1, OUTPUT);
-  pinMode(led2, OUTPUT);
-  //modes
-  pinMode(country, OUTPUT);
-  pinMode(herz, OUTPUT);
-
-  value = EEPROM.read(address);
-  if ((value > 0) && (value < 4)) {
-        region=value;
-  } else {
-     EEPROM.write(address, region);
-  }
-  changeRegion(region);
+// ====================================================================
+// FUNCIONS AUXILIARS
+// ====================================================================
+void setLed(bool on1, bool on2) {
+  digitalWrite(PIN_LED1, on1 ? LED_ON : LED_OFF);
+  digitalWrite(PIN_LED2, on2 ? LED_ON : LED_OFF);
 }
 
-void changeRegion (int val) {
-  switch (val) {
-    case 1:                         //EU
-      digitalWrite(country, LOW );
-      digitalWrite(herz, HIGH );
-      digitalWrite(led1, LEDs ? LOW : HIGH );
-      digitalWrite(led2, LEDs ? HIGH : LOW );
-      EEPROM.write(address, region);
-      region++;
-    case 2:                         //USA
-      digitalWrite(country, HIGH );
-      digitalWrite(herz, HIGH );
-      digitalWrite(led1, LEDs ? HIGH : LOW );
-      digitalWrite(led2, LEDs ? HIGH : LOW );
-      EEPROM.write(address, region);
-      region++;
-    case 3:                         //JAPAN
-      digitalWrite(country, HIGH );
-      digitalWrite(herz, LOW );
-      digitalWrite(led1, LEDs ? HIGH : LOW );
-      digitalWrite(led2, LEDs ? LOW : HIGH );
-      EEPROM.write(address, region);
-      region = 1;
+void setRegionLed(uint8_t reg) {
+  switch (reg) {
+    case 1: setLed(true,  false); break; // EU
+    case 2: setLed(true,  true);  break; // USA
+    case 3: setLed(false, true);  break; // JAPAN
   }
+}
+
+uint8_t nextRegion(uint8_t reg) {
+  return (reg >= 3) ? 1 : (reg + 1);
+}
+
+void releaseReset() {
+  pinMode(PIN_RST, INPUT);       // Alta impedància (no interfereix amb la consola)
+  digitalWrite(PIN_RST, LOW);    // Pull-up intern desactivat
+}
+
+void triggerReset() {
+  digitalWrite(PIN_RST, LOW);
+  pinMode(PIN_RST, OUTPUT);      // Estira la línia de reset a GND
+  delay(RESET_PULSE_MS);
+  releaseReset();                // Allibera la línia
+}
+
+void applyRegion(uint8_t reg, bool saveEeprom) {
+  switch (reg) {
+    case 1: // EU (50Hz, Anglès)
+      digitalWrite(PIN_COUNTRY, HIGH);
+      digitalWrite(PIN_HERZ, LOW);
+      break;
+
+    case 2: // USA (60Hz, Anglès)
+      digitalWrite(PIN_COUNTRY, HIGH);
+      digitalWrite(PIN_HERZ, HIGH);
+      break;
+
+    case 3: // JAPAN (60Hz, Japonès)
+      digitalWrite(PIN_COUNTRY, LOW);
+      digitalWrite(PIN_HERZ, HIGH);
+      break;
+  }
+
+  setRegionLed(reg);
+
+  if (saveEeprom && EEPROM.read(EEPROM_ADDR) != reg) {
+    EEPROM.write(EEPROM_ADDR, reg);
+  }
+}
+
+// ====================================================================
+// SETUP I LOOP
+// ====================================================================
+void setup() {
+  // Alliberar reset immediatament en arrencar
+  releaseReset();
+
+  // Inicialitzar LEDs apagats abans de posar-los en OUTPUT (evita flaix en ànode comú)
+  digitalWrite(PIN_LED1, LED_OFF);
+  digitalWrite(PIN_LED2, LED_OFF);
+  pinMode(PIN_LED1, OUTPUT);
+  pinMode(PIN_LED2, OUTPUT);
+
+  pinMode(PIN_BTN, INPUT_PULLUP);
+  pinMode(PIN_COUNTRY, OUTPUT);
+  pinMode(PIN_HERZ, OUTPUT);
+
+  // Recuperar l'última regió guardada a l'EEPROM
+  uint8_t saved = EEPROM.read(EEPROM_ADDR);
+  if (saved >= 1 && saved <= 3) {
+    region = saved;
+  } else {
+    region = 1;
+    EEPROM.write(EEPROM_ADDR, region);
+  }
+
+  applyRegion(region, false);
 }
 
 void loop() {
-  btnState = digitalRead(btn);
+  if (digitalRead(PIN_BTN) == LOW) {
+    delay(DEBOUNCE_MS);
 
-  if (!btnState) {                  //GND = Reset is pressed
-    while (!btnState) {             //while btn is pressed
-      delay(200);                   //delay of 200ms
-      timepress++;                  //timepress increment
-      if (timepress >= 10) {        //if +200ms starts a LED animation
-        if (timepress % 3) {        //LED change color each 600ms
-            digitalWrite(led1, HIGH );
-            digitalWrite(led2, LOW );
+    if (digitalRead(PIN_BTN) == LOW) {
+      uint16_t heldMs       = DEBOUNCE_MS;
+      uint16_t cycleMs      = 0;
+      bool selectingRegion  = false;
+      uint8_t previewRegion = region;
+
+      while (digitalRead(PIN_BTN) == LOW) {
+        delay(20);
+
+        if (!selectingRegion) {
+          heldMs += 20;
+          if (heldMs >= HOLD_THRESHOLD_MS) {
+            selectingRegion = true;
+            cycleMs = 0;
+            previewRegion = nextRegion(previewRegion);
+            setRegionLed(previewRegion);
+          }
         } else {
-            digitalWrite(led1, LOW );
-            digitalWrite(led2, HIGH );
+          cycleMs += 20;
+          if (cycleMs >= CYCLE_INTERVAL_MS) {
+            cycleMs = 0;
+            previewRegion = nextRegion(previewRegion);
+            setRegionLed(previewRegion);
+          }
         }
       }
-      btnState = digitalRead(btn);  //read btn again
-    }
-    if (timepress >= 10) {          //if timepress 10*200ms = 2000ms = 2 seconds
-      digitalWrite(rst, LOW);       //send LOW to simulate reset press
-      delay(10);                    //little delay
-      digitalWrite(rst, HIGH);      //back to HIGH
-    } else {
-      changeRegion(region);         //timpress < 2 seconds than change region
+
+      if (selectingRegion) {
+        // Aplica la regió escollida en deixar anar el botó
+        region = previewRegion;
+        applyRegion(region, true);
+      } else {
+        // Pulsació curta: reset normal de la consola
+        setLed(false, false);
+        triggerReset();
+        setRegionLed(region);
+      }
+
+      delay(50); // Antirebots en alliberar el botó
     }
   }
 }
